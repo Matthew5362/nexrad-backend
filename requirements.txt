@@ -1,0 +1,8 @@
+arm-pyart>=2.0.0
+boto3>=1.34.0
+flask>=3.0.0
+flask-cors>=4.0.0
+matplotlib>=3.8.0
+numpy>=1.26.0
+pillow>=10.0.0
+gunicorn>=21.0.0
