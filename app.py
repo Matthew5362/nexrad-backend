@@ -1,8 +1,8 @@
 """
-NEXRAD Radar Backend - fetches Level2 from AWS S3, renders with Py-ART
-Deploy free on Railway.app or Render.com
+NEXRAD Radar Backend
+Fetches Level 2 from AWS S3, renders with Py-ART, serves PNG images.
 """
-import io, os, time, json, threading, logging, urllib.request, re
+import io, os, time, json, threading, logging, re
 from datetime import datetime, timezone, timedelta
 import numpy as np
 import pyart
@@ -11,6 +11,9 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from flask import Flask, jsonify, request, Response
 from flask_cors import CORS
+import boto3
+from botocore import UNSIGNED
+from botocore.config import Config
 
 app = Flask(__name__)
 CORS(app)
@@ -20,6 +23,14 @@ log = logging.getLogger(__name__)
 CACHE = {}
 CACHE_TTL = 300
 LOCK = threading.Lock()
+
+# S3 client - anonymous access to public NOAA bucket
+S3 = boto3.client(
+    's3',
+    config=Config(signature_version=UNSIGNED),
+    region_name='us-east-1'
+)
+BUCKET = 'noaa-nexrad-level2'
 
 PRODUCTS = {
     'reflectivity':               {'field':'reflectivity',               'label':'Reflectivity (dBZ)',      'vmin':-20, 'vmax':75,   'cmap':'NWSRef'},
@@ -85,35 +96,37 @@ SITES = [
 ]
 
 
-def list_keys(site, date_str):
-    url = f'https://noaa-nexrad-level2.s3.amazonaws.com/?list-type=2&prefix={date_str}/{site}/&max-keys=100'
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'NexradApp/1.0'})
-        xml = urllib.request.urlopen(req, timeout=15).read().decode()
-        keys = re.findall(r'<Key>([^<]+)</Key>', xml)
-        return [k for k in keys if ('_V06' in k or '_V08' in k) and not k.endswith('MDM')]
-    except Exception as e:
-        log.warning(f"list_keys {site} {date_str}: {e}")
-        return []
-
-
 def get_latest_key(site):
+    """Find the most recent Level 2 file for a site using boto3 anonymous access."""
     now = datetime.now(timezone.utc)
     for delta in range(3):
         d = now - timedelta(days=delta)
-        keys = list_keys(site, d.strftime('%Y/%m/%d'))
-        if keys:
-            return sorted(keys)[-1]
+        prefix = f"{d.strftime('%Y/%m/%d')}/{site}/"
+        try:
+            resp = S3.list_objects_v2(Bucket=BUCKET, Prefix=prefix, MaxKeys=200)
+            objs = resp.get('Contents', [])
+            # Filter to real scan files only
+            scans = [o for o in objs
+                     if ('_V06' in o['Key'] or '_V08' in o['Key'])
+                     and 'MDM' not in o['Key']]
+            if scans:
+                latest = sorted(scans, key=lambda x: x['Key'])[-1]
+                log.info(f"Found: {latest['Key']}")
+                return latest['Key']
+        except Exception as e:
+            log.warning(f"S3 list {prefix}: {e}")
     return None
 
 
 def download_file(key):
-    url = f'https://noaa-nexrad-level2.s3.amazonaws.com/{key}'
+    """Download a Level 2 file from S3."""
     try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'NexradApp/1.0'})
-        return urllib.request.urlopen(req, timeout=90).read()
+        buf = io.BytesIO()
+        S3.download_fileobj(BUCKET, key, buf)
+        buf.seek(0)
+        return buf.read()
     except Exception as e:
-        log.error(f"download {key}: {e}")
+        log.error(f"Download {key}: {e}")
         return None
 
 
@@ -121,7 +134,7 @@ def parse_radar(data):
     try:
         return pyart.io.read_nexrad_archive(io.BytesIO(data))
     except Exception as e:
-        log.error(f"parse: {e}")
+        log.error(f"Parse error: {e}")
         return None
 
 
@@ -131,8 +144,10 @@ def get_bounds(radar):
     max_r = float(radar.range['data'][-1]) / 1000.0
     dlat = max_r / 111.0
     dlon = max_r / (111.0 * np.cos(np.radians(lat)))
-    return {'lat': lat, 'lon': lon, 'max_range_km': max_r,
-            'bounds': [[lat-dlat, lon-dlon], [lat+dlat, lon+dlon]]}
+    return {
+        'lat': lat, 'lon': lon, 'max_range_km': max_r,
+        'bounds': [[lat - dlat, lon - dlon], [lat + dlat, lon + dlon]]
+    }
 
 
 def render_product(radar, product, sweep=0):
@@ -141,7 +156,7 @@ def render_product(radar, product, sweep=0):
         return None
     field = cfg['field']
     if field not in radar.fields:
-        log.warning(f"{field} not available; have {list(radar.fields.keys())}")
+        log.warning(f"{field} not in radar. Have: {list(radar.fields.keys())}")
         return None
     sweep = min(sweep, radar.nsweeps - 1)
     try:
@@ -149,9 +164,11 @@ def render_product(radar, product, sweep=0):
         fig.patch.set_alpha(0)
         ax.set_facecolor('none')
         display = pyart.graph.RadarDisplay(radar)
-        display.plot_ppi(field, sweep=sweep, ax=ax,
-                         vmin=cfg['vmin'], vmax=cfg['vmax'], cmap=cfg['cmap'],
-                         colorbar_flag=False, title_flag=False, axislabels_flag=False)
+        display.plot_ppi(
+            field, sweep=sweep, ax=ax,
+            vmin=cfg['vmin'], vmax=cfg['vmax'], cmap=cfg['cmap'],
+            colorbar_flag=False, title_flag=False, axislabels_flag=False,
+        )
         ax.set_aspect('equal')
         ax.axis('off')
         buf = io.BytesIO()
@@ -161,10 +178,12 @@ def render_product(radar, product, sweep=0):
         buf.seek(0)
         return buf.read()
     except Exception as e:
-        log.error(f"render {product}: {e}")
+        log.error(f"Render {product}: {e}")
         plt.close('all')
         return None
 
+
+# ── Routes ──────────────────────────────────────────────────────────────────
 
 @app.route('/api/sites')
 def api_sites():
@@ -212,7 +231,7 @@ def api_radar(site, product):
     png = render_product(radar, product, sweep)
     if not png:
         fields = list(radar.fields.keys())
-        return jsonify({'error': f'{product} not in this scan', 'available': fields}), 404
+        return jsonify({'error': f'{product} not in scan', 'available': fields}), 404
 
     with LOCK:
         CACHE[ck] = (time.time(), png, bounds)
@@ -236,8 +255,12 @@ def api_meta(site):
     radar = parse_radar(data)
     if not radar:
         return jsonify({'error': 'Parse failed'}), 500
-    return jsonify({'site': site, 'key': key, 'fields': list(radar.fields.keys()),
-                    'nsweeps': radar.nsweeps, **get_bounds(radar)})
+    return jsonify({
+        'site': site, 'key': key,
+        'fields': list(radar.fields.keys()),
+        'nsweeps': radar.nsweeps,
+        **get_bounds(radar)
+    })
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)), debug=False)
